@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Datasets and personal data
+data/ml-32m/
+data/processed/
+data/ml-32m.zip
+data/user_feedback.csv
+
+# Generated model files
+output/*.npz
+output/*meta.json
+output/advanced_candidates.csv
+output/collaborative_recommendations.csv
+output/content_based_recommendations.csv
+output/hybrid_recommendations.csv
+output/personalized_recommendations.csv
+output/popularity_recommendations.csv
+output/svd_recommendations.csv
+
+# System files
+.DS_Store
+Thumbs.db
+
+# Editors
+.vscode/
