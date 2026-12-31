@@ -2,7 +2,11 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 from sklearn.metrics.pairwise import cosine_similarity
-from surprise import Dataset, Reader, SVD
+
+from feedback_manager import (
+    get_user_feedback,
+    get_not_interested_movies
+)
 
 # --------------------------------------------------
 # Project paths
@@ -10,226 +14,339 @@ from surprise import Dataset, Reader, SVD
 
 ROOT = Path(__file__).resolve().parents[1]
 
-ratings_path = ROOT / "data" / "ml-32m" / "ratings.csv"
-movies_path = ROOT / "data" / "ml-32m" / "movies.csv"
-genre_path = ROOT / "data" / "processed" / "genre_features.csv"
+RATINGS_PATH = ROOT / "data" / "ml-32m" / "ratings.csv"
+MOVIES_PATH = ROOT / "data" / "ml-32m" / "movies.csv"
+GENRES_PATH = ROOT / "data" / "processed" / "genre_features.csv"
 
-output_path = ROOT / "output" / "hybrid_recommendations.csv"
+OUTPUT_PATH = ROOT / "output" / "hybrid_recommendations.csv"
 
-# --------------------------------------------------
-# Load data
-# --------------------------------------------------
-
-print("Loading ratings and movie metadata...")
-
-ratings = pd.read_csv(ratings_path)
-movies = pd.read_csv(movies_path)
-genre_features = pd.read_csv(genre_path)
+USER_ID = 999999
+TOP_N = 20
 
 # --------------------------------------------------
-# Select active users for a more useful experiment
+# Load movie data
 # --------------------------------------------------
 
-print("Selecting users with substantial rating history...")
+def load_movie_data():
 
-user_counts = ratings.groupby("userId").size()
+    movies = pd.read_csv(MOVIES_PATH)
+    genre_features = pd.read_csv(GENRES_PATH)
 
-active_users = user_counts.nlargest(300).index
+    movie_data = movies.merge(
+        genre_features,
+        on="movieId",
+        how="left"
+    )
 
-active_ratings = ratings[
-    ratings["userId"].isin(active_users)
-].copy()
+    genre_columns = [
+        column for column in genre_features.columns
+        if column.startswith("genre_")
+    ]
 
-# Limit each selected user's ratings to at most 500
-rating_parts = []
+    movie_data[genre_columns] = (
+        movie_data[genre_columns].fillna(0)
+    )
 
-for user_id, group in active_ratings.groupby("userId"):
-    if len(group) > 500:
-        group = group.sample(n=500, random_state=42)
+    return movie_data, genre_columns
 
-    rating_parts.append(group)
-
-sample_ratings = pd.concat(rating_parts, ignore_index=True)
-
-print("Experiment ratings:", len(sample_ratings))
-print("Experiment users:", sample_ratings["userId"].nunique())
-
-# --------------------------------------------------
-# Train SVD
-# --------------------------------------------------
-
-reader = Reader(rating_scale=(0.5, 5.0))
-
-data = Dataset.load_from_df(
-    sample_ratings[["userId", "movieId", "rating"]],
-    reader
-)
-
-trainset = data.build_full_trainset()
-
-svd_model = SVD(
-    n_factors=50,
-    n_epochs=20,
-    random_state=42
-)
-
-print("Training SVD...")
-svd_model.fit(trainset)
 
 # --------------------------------------------------
-# Select a well-represented user
+# Calculate movie popularity
 # --------------------------------------------------
 
-selected_user = (
-    sample_ratings.groupby("userId")
-    .size()
-    .idxmax()
-)
+def calculate_popularity():
 
-user_ratings = sample_ratings[
-    sample_ratings["userId"] == selected_user
-].copy()
+    print("Calculating movie popularity...")
 
-rated_movies = set(user_ratings["movieId"])
+    chunk_size = 1_000_000
+    aggregates = []
 
-print("Selected user:", selected_user)
-print("User rating history:", len(user_ratings))
+    for chunk in pd.read_csv(
+        RATINGS_PATH,
+        usecols=["movieId", "rating"],
+        chunksize=chunk_size
+    ):
 
-# --------------------------------------------------
-# Prepare genre features
-# --------------------------------------------------
+        grouped = chunk.groupby("movieId")["rating"].agg(
+            ["sum", "count"]
+        )
 
-movie_data = movies.merge(
-    genre_features,
-    on="movieId",
-    how="left"
-)
+        aggregates.append(grouped)
 
-genre_columns = [
-    column
-    for column in genre_features.columns
-    if column.startswith("genre_")
-]
+    combined = pd.concat(aggregates)
 
-genre_matrix = movie_data[genre_columns].fillna(0).values
+    combined = combined.groupby(level=0).sum()
 
-# --------------------------------------------------
-# Build rating-weighted genre preference profile
-# --------------------------------------------------
+    combined["mean_rating"] = (
+        combined["sum"] / combined["count"]
+    )
 
-user_movie_data = user_ratings.merge(
-    movie_data[["movieId"] + genre_columns],
-    on="movieId",
-    how="inner"
-)
+    global_mean = (
+        combined["sum"].sum()
+        / combined["count"].sum()
+    )
 
-# Higher-rated movies contribute more to genre preference.
-# Ratings below 2.5 still contribute a small positive weight.
-weights = np.maximum(
-    user_movie_data["rating"].values - 2.5,
-    0.1
-)
+    minimum_votes = combined["count"].quantile(0.90)
 
-user_genre_profile = np.average(
-    user_movie_data[genre_columns].values,
-    axis=0,
-    weights=weights
-)
+    combined["popularity_score"] = (
+        (
+            combined["count"]
+            / (combined["count"] + minimum_votes)
+        )
+        * combined["mean_rating"]
+        +
+        (
+            minimum_votes
+            / (combined["count"] + minimum_votes)
+        )
+        * global_mean
+    )
+
+    return combined[["popularity_score"]].reset_index()
+
 
 # --------------------------------------------------
-# Calculate content affinity
+# Generate live hybrid recommendations
 # --------------------------------------------------
 
-content_scores = cosine_similarity(
-    user_genre_profile.reshape(1, -1),
-    genre_matrix
-).flatten()
+def generate_recommendations(user_id=USER_ID, top_n=TOP_N):
 
-movie_data["content_score"] = content_scores
+    print("\nGenerating personalized hybrid recommendations...")
 
-# --------------------------------------------------
-# Candidate movies
-# --------------------------------------------------
+    movie_data, genre_columns = load_movie_data()
 
-known_movie_ids = {
-    trainset.to_raw_iid(inner_id)
-    for inner_id in trainset.all_items()
-}
+    feedback = get_user_feedback(user_id)
 
-candidate_movies = movie_data[
-    (~movie_data["movieId"].isin(rated_movies))
-    &
-    (movie_data["movieId"].isin(known_movie_ids))
-].copy()
+    not_interested = get_not_interested_movies(user_id)
 
-# --------------------------------------------------
-# SVD predicted ratings
-# --------------------------------------------------
+    # --------------------------------------------------
+    # Exclude already rated and disliked movies
+    # --------------------------------------------------
 
-print("Predicting ratings...")
+    rated_movies = set()
 
-candidate_movies["svd_score"] = candidate_movies["movieId"].apply(
-    lambda movie_id: svd_model.predict(
-        selected_user,
-        movie_id
-    ).est
-)
+    if not feedback.empty:
 
-# --------------------------------------------------
-# Normalize ratings to a fixed scale
-# --------------------------------------------------
+        rated_movies = set(
+            feedback.loc[
+                feedback["rating"].notna(),
+                "movieId"
+            ].astype(int)
+        )
 
-candidate_movies["svd_normalized"] = (
-    candidate_movies["svd_score"] - 0.5
-) / 4.5
+    excluded_movies = rated_movies | set(not_interested)
 
-candidate_movies["svd_normalized"] = (
-    candidate_movies["svd_normalized"].clip(0, 1)
-)
+    # --------------------------------------------------
+    # Add popularity scores
+    # --------------------------------------------------
 
-# Content cosine similarity is already in [0, 1]
-candidate_movies["content_normalized"] = (
-    candidate_movies["content_score"].clip(0, 1)
-)
+    popularity = calculate_popularity()
 
-# --------------------------------------------------
-# Hybrid scoring
-# --------------------------------------------------
+    movie_data = movie_data.merge(
+        popularity,
+        on="movieId",
+        how="left"
+    )
 
-# Initial weighting; we'll tune it through evaluation.
-candidate_movies["hybrid_score"] = (
-    0.75 * candidate_movies["svd_normalized"]
-    + 0.25 * candidate_movies["content_normalized"]
-)
+    movie_data["popularity_score"] = (
+        movie_data["popularity_score"].fillna(0)
+    )
 
-# --------------------------------------------------
-# Top recommendations
-# --------------------------------------------------
+    min_pop = movie_data["popularity_score"].min()
+    max_pop = movie_data["popularity_score"].max()
 
-recommendations = candidate_movies.sort_values(
-    "hybrid_score",
-    ascending=False
-).head(20)
+    if max_pop > min_pop:
 
-print("\nIMPROVED HYBRID RECOMMENDATIONS")
-print(
-    recommendations[
-        [
-            "title",
-            "genres",
-            "svd_score",
-            "content_score",
-            "hybrid_score"
+        movie_data["popularity_normalized"] = (
+            (movie_data["popularity_score"] - min_pop)
+            / (max_pop - min_pop)
+        )
+
+    else:
+
+        movie_data["popularity_normalized"] = 0.0
+
+    # --------------------------------------------------
+    # Build user genre preferences
+    # --------------------------------------------------
+
+    movie_data["content_score"] = 0.0
+
+    if not feedback.empty and genre_columns:
+
+        rated_feedback = feedback[
+            feedback["rating"].notna()
+        ].copy()
+
+        rated_feedback["rating"] = pd.to_numeric(
+            rated_feedback["rating"],
+            errors="coerce"
+        )
+
+        rated_feedback = rated_feedback.dropna(
+            subset=["rating"]
+        )
+
+        rated_feedback = rated_feedback.merge(
+            movie_data[["movieId"] + genre_columns],
+            on="movieId",
+            how="inner"
+        )
+
+        positive_rows = rated_feedback[
+            rated_feedback["rating"] >= 3.5
         ]
-    ].to_string(index=False)
-)
+
+        negative_rows = rated_feedback[
+            rated_feedback["rating"] <= 2.5
+        ]
+
+        candidate_genres = movie_data[
+            genre_columns
+        ].to_numpy(dtype=float)
+
+        positive_similarity = np.zeros(len(movie_data))
+        negative_similarity = np.zeros(len(movie_data))
+
+        # Positive preferences
+        if not positive_rows.empty:
+
+            positive_weights = (
+                positive_rows["rating"].to_numpy(dtype=float) - 3.0
+            )
+
+            positive_profile = np.average(
+                positive_rows[genre_columns].to_numpy(dtype=float),
+                axis=0,
+                weights=positive_weights
+            )
+
+            positive_similarity = cosine_similarity(
+                positive_profile.reshape(1, -1),
+                candidate_genres
+            )[0]
+
+        # Negative preferences
+        if not negative_rows.empty:
+
+            negative_weights = (
+                3.0 - negative_rows["rating"].to_numpy(dtype=float)
+            )
+
+            negative_profile = np.average(
+                negative_rows[genre_columns].to_numpy(dtype=float),
+                axis=0,
+                weights=negative_weights
+            )
+
+            negative_similarity = cosine_similarity(
+                negative_profile.reshape(1, -1),
+                candidate_genres
+            )[0]
+
+        # Calculate content preference
+        if not positive_rows.empty:
+
+            content_scores = (
+                positive_similarity
+                * (1 - 0.5 * negative_similarity)
+            )
+
+        elif not negative_rows.empty:
+
+            content_scores = 1 - negative_similarity
+
+        else:
+
+            content_scores = np.zeros(len(movie_data))
+
+        movie_data["content_score"] = np.clip(
+            content_scores,
+            0,
+            1
+        )
+
+    # --------------------------------------------------
+    # Hybrid scoring
+    # --------------------------------------------------
+
+    if not feedback.empty:
+
+        movie_data["hybrid_score"] = (
+            0.70 * movie_data["content_score"]
+            +
+            0.30 * movie_data["popularity_normalized"]
+        )
+
+    else:
+
+        # Popularity fallback for new users
+        movie_data["hybrid_score"] = (
+            movie_data["popularity_normalized"]
+        )
+
+    # --------------------------------------------------
+    # Remove rated and disliked movies
+    # --------------------------------------------------
+
+    movie_data = movie_data[
+        ~movie_data["movieId"].isin(excluded_movies)
+    ]
+
+    # --------------------------------------------------
+    # Select recommendations
+    # --------------------------------------------------
+
+    recommendations = movie_data.sort_values(
+        "hybrid_score",
+        ascending=False
+    ).head(top_n)
+
+    output_columns = [
+        "movieId",
+        "title",
+        "genres",
+        "content_score",
+        "popularity_normalized",
+        "hybrid_score"
+    ]
+
+    recommendations = recommendations[
+        output_columns
+    ]
+
+    # --------------------------------------------------
+    # Save recommendations
+    # --------------------------------------------------
+
+    OUTPUT_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    recommendations.to_csv(
+        OUTPUT_PATH,
+        index=False
+    )
+
+    print("\nHYBRID MOVIE RECOMMENDATIONS")
+
+    print(
+        recommendations.to_string(index=False)
+    )
+
+    print("\nRecommendations saved:", OUTPUT_PATH)
+
+    print("Rated movies excluded:", len(rated_movies))
+    print("Not Interested movies excluded:", len(not_interested))
+
+    return recommendations
+
 
 # --------------------------------------------------
-# Save results
+# Run
 # --------------------------------------------------
 
-recommendations.to_csv(output_path, index=False)
+if __name__ == "__main__":
 
-print("\nHybrid recommendations saved successfully!")
-print("Selected user:", selected_user)
-print("Output:", output_path)
+    generate_recommendations(USER_ID, TOP_N)

@@ -23,8 +23,8 @@ st.set_page_config(
 ROOT = Path(__file__).resolve().parent
 MOVIES_FILE = ROOT / "data" / "ml-32m" / "movies.csv"
 FEEDBACK_FILE = ROOT / "data" / "user_feedback.csv"
-RECOMMENDATIONS_FILE = ROOT / "output" / "advanced_recommendations.csv"
-RECOMMENDER_SCRIPT = ROOT / "src" / "advanced_recommender.py"
+RECOMMENDATIONS_FILE = ROOT / "output" / "hybrid_recommendations.csv"
+RECOMMENDER_SCRIPT = ROOT / "src" / "hybrid_recommender.py"
 
 USER_ID = 999999
 
@@ -815,13 +815,15 @@ elif page == "Recommendations":
     else:
 
         score_columns = [
-            "diversified_score",
-            "relevance_score",
-            "content_preference",
-            "score",
-            "prediction",
-            "estimated_rating"
-        ]
+    "hybrid_score",
+    "content_score",
+    "diversified_score",
+    "relevance_score",
+    "content_preference",
+    "score",
+    "prediction",
+    "estimated_rating"
+]
 
         score_column = next(
             (c for c in score_columns if c in recommendations.columns),

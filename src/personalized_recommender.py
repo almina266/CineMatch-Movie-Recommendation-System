@@ -16,7 +16,6 @@ GENRES_PATH = ROOT / "data" / "processed" / "genre_features.csv"
 
 OUTPUT_PATH = ROOT / "output" / "personalized_recommendations.csv"
 
-# Temporary test user from our feedback-manager test
 USER_ID = 999999
 
 TOP_N = 20
@@ -47,7 +46,6 @@ def calculate_popularity():
         aggregates.append(grouped)
 
     combined = pd.concat(aggregates)
-
     combined = combined.groupby(level=0).sum()
 
     combined["mean_rating"] = (
@@ -87,7 +85,7 @@ def generate_recommendations(user_id, top_n=20):
             "Recommendations will use popularity."
         )
 
-    # Movies explicitly rated by this user
+    # Identify movies already rated
     rated_movies = set()
 
     if not feedback.empty:
@@ -98,7 +96,7 @@ def generate_recommendations(user_id, top_n=20):
             ].astype(int)
         )
 
-    # Movies explicitly marked Not Interested
+    # Identify movies marked Not Interested
     not_interested = get_not_interested_movies(user_id)
 
     excluded_movies = rated_movies | not_interested
@@ -107,7 +105,7 @@ def generate_recommendations(user_id, top_n=20):
 
     popularity = calculate_popularity()
 
-    # Merge popularity with movies and genres
+    # Combine movie information
     movie_data = movies.merge(
         popularity,
         on="movieId",
@@ -133,7 +131,7 @@ def generate_recommendations(user_id, top_n=20):
         movie_data[genre_columns].fillna(0)
     )
 
-    # Normalize popularity to 0–1
+    # Normalize popularity between 0 and 1
     min_pop = movie_data["popularity_score"].min()
     max_pop = movie_data["popularity_score"].max()
 
@@ -143,99 +141,114 @@ def generate_recommendations(user_id, top_n=20):
             / (max_pop - min_pop)
         )
     else:
-        movie_data["popularity_normalized"] = 0
+        movie_data["popularity_normalized"] = 0.0
 
     movie_data["genre_score"] = 0.0
 
-    # Build a genre profile from explicit user ratings
-    if not feedback.empty:
+    # Build separate positive and negative genre profiles
+    if not feedback.empty and genre_columns:
 
         rated_feedback = feedback[
             feedback["rating"].notna()
         ].copy()
 
+        rated_feedback["rating"] = pd.to_numeric(
+            rated_feedback["rating"],
+            errors="coerce"
+        )
+
+        rated_feedback = rated_feedback.dropna(
+            subset=["rating"]
+        )
+
+        rated_feedback = rated_feedback.merge(
+            genre_features,
+            on="movieId",
+            how="inner"
+        )
+
         if not rated_feedback.empty:
 
-            rated_feedback["rating"] = pd.to_numeric(
-                rated_feedback["rating"],
-                errors="coerce"
-            )
+            positive_rows = rated_feedback[
+                rated_feedback["rating"] >= 3.5
+            ]
 
-            rated_feedback = rated_feedback.dropna(
-                subset=["rating"]
-            )
+            negative_rows = rated_feedback[
+                rated_feedback["rating"] <= 2.5
+            ]
 
-            rated_feedback["preference_weight"] = (
-                rated_feedback["rating"] - 3.0
-            )
+            candidate_genres = movie_data[
+                genre_columns
+            ].to_numpy(dtype=float)
 
-            rated_feedback = rated_feedback.merge(
-                genre_features,
-                on="movieId",
-                how="inner"
-            )
+            # Positive genre similarity
+            if not positive_rows.empty:
 
-            if not rated_feedback.empty:
-
-                genre_matrix = rated_feedback[
+                positive_matrix = positive_rows[
                     genre_columns
                 ].to_numpy(dtype=float)
 
-                weights = rated_feedback[
-                    "preference_weight"
-                ].to_numpy(dtype=float)
-
-                profile = np.average(
-                    genre_matrix,
-                    axis=0,
-                    weights=(
-                        np.abs(weights)
-                        if np.abs(weights).sum() > 0
-                        else None
-                    )
+                positive_weights = (
+                    positive_rows["rating"].to_numpy(dtype=float)
+                    - 3.0
                 )
 
-                # Positive genre preference from high ratings
-                positive_rows = rated_feedback[
-                    rated_feedback["rating"] >= 3.5
-                ]
+                positive_profile = np.average(
+                    positive_matrix,
+                    axis=0,
+                    weights=positive_weights
+                )
 
-                if not positive_rows.empty:
+                positive_similarity = cosine_similarity(
+                    positive_profile.reshape(1, -1),
+                    candidate_genres
+                )[0]
 
-                    positive_matrix = positive_rows[
+                # Negative genre similarity
+                negative_similarity = np.zeros(
+                    len(movie_data)
+                )
+
+                if not negative_rows.empty:
+
+                    negative_matrix = negative_rows[
                         genre_columns
                     ].to_numpy(dtype=float)
 
-                    positive_weights = (
-                        positive_rows["rating"].to_numpy()
-                        - 3.0
+                    negative_weights = (
+                        3.0
+                        - negative_rows["rating"].to_numpy(
+                            dtype=float
+                        )
                     )
 
-                    profile = np.average(
-                        positive_matrix,
+                    negative_profile = np.average(
+                        negative_matrix,
                         axis=0,
-                        weights=positive_weights
+                        weights=negative_weights
                     )
 
-                    candidate_genres = movie_data[
-                        genre_columns
-                    ].to_numpy(dtype=float)
-
-                    similarities = cosine_similarity(
-                        profile.reshape(1, -1),
+                    negative_similarity = cosine_similarity(
+                        negative_profile.reshape(1, -1),
                         candidate_genres
                     )[0]
 
-                    movie_data["genre_score"] = similarities
+                # Reward preferred genres and reduce disliked genres
+                movie_data["genre_score"] = np.clip(
+                    positive_similarity
+                    * (1 - 0.5 * negative_similarity),
+                    0,
+                    1
+                )
 
-    # Blend preference similarity with popularity
+    # Combine genre preference and popularity
     movie_data["personalized_score"] = (
         0.70 * movie_data["genre_score"]
         +
         0.30 * movie_data["popularity_normalized"]
     )
 
-    # Exclude movies already rated or disliked
+    # Exclude rated and disliked movies
     movie_data = movie_data[
         ~movie_data["movieId"].isin(excluded_movies)
     ]
